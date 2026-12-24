@@ -1,0 +1,93 @@
+# Omniscout
+
+Give Omniscout a direction and it sends AI scouts across the web, then hands you one ranked index
+of links worth opening. Scouts can come from different providers in the same run, so GPT, Claude,
+Gemini and DeepSeek can all feed one index.
+
+Omniscout starts each provider's own command-line tool, signed in as you. That means GPT, Claude
+and Gemini runs can use the plan you already pay for.
+
+> [!NOTE]
+> This first version has been tested with stand-ins for the four tools, not yet with a signed-in
+> account of any provider. Expect to adjust details on the first real runs.
+
+## Set up
+
+You need Python 3.11 or newer and at least one of these:
+
+| Name | Tool | Sign in | Pays for runs |
+| --- | --- | --- | --- |
+| `gpt` | [Codex](https://learn.chatgpt.com/docs/codex/cli) (`codex`) | `codex login` | ChatGPT plan |
+| `claude` | [Claude Code](https://code.claude.com/docs) (`claude`) | run `claude` once | Claude plan |
+| `gemini` | [Antigravity CLI](https://antigravity.google/docs/cli/headless/) (`agy`) | run `agy` once | Google plan |
+| `deepseek` | [DeepSeek Harness](https://deepseek.com/harness) (`dsh`) | set `DEEPSEEK_API_KEY` | API credit |
+
+DeepSeek Harness asks for Node.js 24.22 or newer: `npm install -g @deepseek-ai/dsh`.
+
+Antigravity CLI refuses to open pages unattended until you allow it. Add this to
+`~/.gemini/antigravity-cli/settings.json`. It applies to everything you do with `agy`, not only
+Omniscout:
+
+```json
+{ "permissions": { "allow": ["read_url(*)"] } }
+```
+
+If an API key such as `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` is set, that provider's tool may bill
+the key instead of your plan. Unset it to be sure.
+
+Then install Omniscout and see which tools it finds:
+
+```sh
+uv tool install git+https://github.com/Builderbot2000/omniscout
+omniscout doctor
+```
+
+## Use
+
+```sh
+omniscout scout "small workshops that still make mechanical calculators"
+omniscout scout "new ideas in tidal power" --with gpt,claude --scouts 6 --links 40
+```
+
+| Option | Meaning | Default |
+| --- | --- | --- |
+| `--with` | Providers to mix | every installed one |
+| `--scouts` | Scouts per round | 4 |
+| `--links` | Most links in the index | 30 |
+| `--rounds` | Most rounds; later ones only fill gaps | 2 |
+| `--model` | Model for one provider, such as `claude=sonnet`; repeatable, not for DeepSeek | the tool's own |
+| `--timeout` | Seconds one scout may take | 900 |
+| `--no-check` | Skip checking that links open | off |
+| `--out` | Where runs are saved | `runs` |
+
+Each run gets a folder with `index.md` to read, `index.json` for other programs, the brief, and
+what every scout brought back. The command prints only the number of links and the path, so
+another AI session can start a run without filling up its own memory.
+
+## How it works
+
+1. One provider turns your direction into a brief and splits it into angles that do not overlap.
+2. Scouts take one angle each, in turn across the providers, and work at the same time in separate
+   processes. If one fails, another provider takes over its angle.
+3. If scouts report gaps, a second round may fill them.
+4. Omniscout merges the results without AI: it joins duplicates, ranks by rating and by how many
+   scouts found the page, and checks that links open.
+
+## Safety
+
+Web pages can contain text that tries to steer an AI. Scouts start in an empty folder, and each
+provider's keys are hidden from the others.
+
+- **Claude Code** gets only web search and page reading.
+- **Codex** has its shell, apps and plugins off and runs in its read-only sandbox.
+- **DeepSeek Harness** has its shell, file and subagent tools off and runs read-only. Its page
+  reader can reach addresses on your own network.
+- **Antigravity CLI** runs in its terminal sandbox under your own permission rules, so keep those
+  tight.
+
+## Develop
+
+```sh
+uv run pytest
+uv run ruff check . && uv run ruff format --check .
+```
