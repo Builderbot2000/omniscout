@@ -109,9 +109,10 @@ without filling up its own memory.
    search profile.
 2. One provider turns your direction into a brief and splits it into angles that differ in topic
    and in search strategy.
-3. Omniscout runs the searches that need a site's own filters itself and shares the results out
-   among the scouts, because some providers' tools cannot use them. So far it can do this for
-   [syosetu](https://syosetu.com/). On other sites, scouts search for themselves.
+3. Some providers' tools cannot use a site's own search and filters. So the plan includes the
+   addresses of filtered searches, tag pages, feeds or open APIs on whichever sites suit the
+   direction, and Omniscout opens them itself and hands the results to the scouts. If some cannot
+   be read, it asks once for replacements.
 4. Scouts take one angle each, in turn across the providers, and work at the same time in separate
    processes. They choose and change their own strategy, such as rare tag combinations, a site's
    filters and sort orders, or a creator's other works. If one fails, another
@@ -120,10 +121,15 @@ without filling up its own memory.
 6. Omniscout merges the results without AI: it joins duplicates, ranks by rating and by how many
    scouts found the page, and checks that links open.
 
+Omniscout cannot open searches that need a sign-in, that only appear in a full browser, or that
+sit behind bot checks. It also follows each site's `robots.txt`. On those sites, scouts search with
+their own tools.
+
 ## Safety
 
 Web pages can contain text that tries to steer an AI. Scouts start in an empty folder, and each
 provider's keys are hidden from the others.
+Omniscout's own page opening refuses addresses on private networks.
 
 - **Claude Code** gets only web search and page reading.
 - **Codex** has its shell, apps and plugins off and runs in its read-only sandbox.

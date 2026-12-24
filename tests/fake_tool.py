@@ -78,6 +78,8 @@ elif "You plan a web scouting run" in prompt:
             for n in range(1, count + 1)
         ],
     }
+elif "Suggest a working replacement" in prompt:
+    answer = {"searches": json.loads(os.environ.get("FAKE_REPAIRS", "[]"))}
 elif "finished a first round" in prompt:
     answer = {"angles": [{"name": "Gap angle", "focus": "gap", "leave_to_others": ""}]}
 else:

@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from omniscout import index, links, prompts, sites
+from omniscout import index, links, prompts, searches
 from omniscout.models import Models
 from omniscout.providers import Provider, ProviderError, stop_all
 
@@ -64,14 +64,16 @@ def scouting_run(
     say(f"Looking for: {brief['looking_for']}")
 
     reports: list[index.Report] = []
-    seen = {index.key(url) for url in examples}
+    searched: set[str] = set()
     for number in range(options.rounds):
         if number:
             angles = _next_angles(brief, profile, reports, providers, options)
             if not angles:
                 break
             say("Filling gaps from the first round")
-        shelves = _search_sites(angles, seen, folder, len(reports), say)
+        shelves = _search_sites(
+            brief, angles, searched, providers, options, folder, len(reports), say
+        )
         reports += _send_scouts(
             brief, profile, angles, shelves, providers, options, folder, len(reports), say
         )
@@ -189,7 +191,7 @@ def _read_angles(value: object, limit: int) -> list[dict]:
     for item in value if isinstance(value, list) else []:
         if isinstance(item, dict) and index.clean(item.get("name")):
             angle = {k: index.clean(item.get(k)) for k in ("name", "focus", "leave_to_others")}
-            angle["site_searches"] = sites.read_searches(item.get("site_searches"))
+            angle["site_searches"] = searches.read_plan(item.get("site_searches"))
             angles.append(angle)
     return angles[:limit]
 
@@ -233,36 +235,86 @@ def _next_angles(
 
 
 def _search_sites(
-    angles: list[dict], seen: set[str], folder: Path, done: int, say: Callable[[str], None]
-) -> list[list[dict]]:
-    """Run each angle's site searches, so that every scout gets works no other scout has."""
+    brief: dict,
+    angles: list[dict],
+    searched: set[str],
+    providers: list[Provider],
+    options: Options,
+    folder: Path,
+    done: int,
+    say: Callable[[str], None],
+) -> list[str]:
+    """Open each angle's searches and return what its scout is handed."""
+    for angle in angles:
+        # Two scouts with the same results would do the same work twice.
+        fresh = [s for s in angle["site_searches"] if index.key(s["address"]) not in searched]
+        angle["site_searches"] = list({index.key(s["address"]): s for s in fresh}.values())
+        searched |= {index.key(s["address"]) for s in fresh}
+    planned = [s for angle in angles for s in angle["site_searches"]]
+    if not planned:
+        return [""] * len(angles)
+
+    say(f"Opening {len(planned)} searches on the sites themselves")
+    pages = searches.open_all([s["address"] for s in planned])
+    failed = [
+        {**s, "problem": str(pages[s["address"]])}
+        for s in planned
+        if isinstance(pages[s["address"]], searches.SearchError)
+    ]
+    if failed:
+        say(f"{len(failed)} could not be read, so asking for replacements")
+        _replace_failed(brief, failed, angles, searched, providers, options)
+        added = [s for angle in angles for s in angle["site_searches"]]
+        pages |= searches.open_all([s["address"] for s in added if s["address"] not in pages])
+
     shelves = []
+    (folder / "searches").mkdir(exist_ok=True)
     for number, angle in enumerate(angles, done + 1):
-        results, record = [], []
-        for search in angle["site_searches"]:
-            try:
-                count, works = sites.run_search(search)
-            except sites.SiteError as error:
-                say(f"Searching {search['site']} for {search['words']} failed: {error}")
-                record.append({**search, "error": index.clean(error)})
-                continue
-            results.append(works)
-            record.append({**search, "matches": count})
-        shelf = sites.fill_shelf(results, seen)
-        if record:
-            say(f"{len(record)} site searches gave {len(shelf)} works for {angle['name']}")
-            (folder / "searches").mkdir(exist_ok=True)
+        opened = [(s, pages[s["address"]]) for s in angle["site_searches"]]
+        good = [(s, page) for s, page in opened if isinstance(page, str)]
+        shelves.append(searches.shelf(good))
+        if opened:
+            say(f"{len(good)} of {len(opened)} searches worked for {angle['name']}")
+            record = [
+                {**s, "problem": "" if isinstance(page, str) else str(page)} for s, page in opened
+            ]
             name = f"{number:02}-{_slug(angle['name'])}.json"
-            _write(folder / "searches" / name, {"searches": record, "handed_over": shelf})
-        shelves.append(shelf)
+            _write(folder / "searches" / name, {"searches": record, "handed_over": shelves[-1]})
     return shelves
+
+
+def _replace_failed(
+    brief: dict,
+    failed: list[dict],
+    angles: list[dict],
+    searched: set[str],
+    providers: list[Provider],
+    options: Options,
+) -> None:
+    """Ask once for searches that work instead, and add them to the same angles."""
+    try:
+        answer = _ask_any(providers, prompts.repair(brief, failed), prompts.REPAIR_SCHEMA, options)
+    except RunError:
+        return  # The scouts can still search for themselves.
+    items = answer.get("searches") if isinstance(answer.get("searches"), list) else []
+    waiting = {s["address"] for s in failed}
+    for item in items:
+        replaces = item.get("replaces") if isinstance(item, dict) else None
+        new = searches.read_plan([item])
+        if replaces not in waiting or not new or index.key(new[0]["address"]) in searched:
+            continue
+        waiting.remove(replaces)
+        searched.add(index.key(new[0]["address"]))
+        for angle in angles:
+            if replaces in [s["address"] for s in angle["site_searches"]]:
+                angle["site_searches"] += new
 
 
 def _send_scouts(
     brief: dict,
     profile: dict | None,
     angles: list[dict],
-    shelves: list[list[dict]],
+    shelves: list[str],
     providers: list[Provider],
     options: Options,
     folder: Path,
