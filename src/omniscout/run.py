@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from omniscout import index, links, prompts
+from omniscout.models import Models
 from omniscout.providers import Provider, ProviderError, stop_all
 
 
@@ -24,7 +25,7 @@ class Options:
     links: int = 30
     rounds: int = 2
     timeout: int = 900
-    models: dict[str, str] = field(default_factory=dict)
+    models: Models = field(default_factory=Models)
     check_links: bool = True
 
 
@@ -43,6 +44,9 @@ def scouting_run(
     say: Callable[[str], None],
 ) -> Result:
     started = datetime.now()
+    names = [provider.name for provider in providers]
+    models = {role: options.models.describe(role, names) for role in ("lead", "scouts")}
+    say(f"Models for scouts: {models['scouts']}. For planning: {models['lead']}")
     examples = _example_urls(direction)
     profile = _study(direction, examples, providers, options, say) if examples else None
     say(f"Planning with {providers[0].tool}")
@@ -51,7 +55,7 @@ def scouting_run(
     angles = brief.pop("angles")
 
     folder = _new_folder(out, started, brief["title"])
-    _write(folder / "brief.json", {"direction": direction, **brief})
+    _write(folder / "brief.json", {"direction": direction, "models": models, **brief})
     if profile:
         _write(folder / "profile.json", profile)
     say(f"Looking for: {brief['looking_for']}")
@@ -102,7 +106,7 @@ def _study(
     for provider in providers:
         say(f"Studying {len(urls)} linked page(s) with {provider.tool}")
         try:
-            model = options.models.get(provider.name)
+            model = options.models.get("lead", provider.name)
             answer = provider.ask(
                 prompt, prompts.PROFILE_SCHEMA, model=model, timeout=options.timeout
             )
@@ -147,7 +151,7 @@ def _ask_any(providers: list[Provider], prompt: str, schema: dict, options: Opti
     problems = []
     for provider in providers:
         try:
-            model = options.models.get(provider.name)
+            model = options.models.get("lead", provider.name)
             return provider.ask(prompt, schema, model=model, timeout=options.timeout)
         except ProviderError as error:
             problems.append(f"{provider.name}: {error}")
@@ -222,7 +226,7 @@ def _send_scouts(
         problems = []
         for provider in (providers[turn:] + providers[:turn])[:2]:
             try:
-                model = options.models.get(provider.name)
+                model = options.models.get("scouts", provider.name)
                 answer = provider.ask(
                     prompt, prompts.FINDINGS_SCHEMA, model=model, timeout=options.timeout
                 )

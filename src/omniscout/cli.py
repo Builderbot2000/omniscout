@@ -6,6 +6,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from omniscout.models import SettingsError, load
 from omniscout.providers import PROVIDERS, Provider
 from omniscout.run import Options, RunError, scouting_run
 
@@ -55,14 +56,16 @@ def _parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="longest one scout may take (default: %(default)s)",
     )
-    scout.add_argument(
-        "--model",
-        action="append",
-        type=_model,
-        default=[],
-        metavar="PROVIDER=MODEL",
-        help="use this model for a provider; repeatable",
-    )
+    for flag, work in (("--scout-model", "scouts"), ("--lead-model", "studying and planning")):
+        scout.add_argument(
+            flag,
+            action="append",
+            type=_model,
+            default=[],
+            metavar="PROVIDER=MODEL",
+            help=f"model for {work}, such as claude=sonnet; repeatable",
+        )
+    scout.add_argument("--settings", type=Path, metavar="FILE", help="settings file to use")
     scout.add_argument("--no-check", action="store_true", help="skip checking that links open")
     scout.add_argument("--out", type=Path, default=Path("runs"), help="where runs are saved")
     commands.add_parser("doctor", help="show which providers are installed")
@@ -102,8 +105,6 @@ def _model(text: str) -> tuple[str, str]:
     name, _, model = text.partition("=")
     if name not in PROVIDERS or not model:
         raise argparse.ArgumentTypeError("write it as provider=model, such as claude=sonnet")
-    if name == "deepseek":
-        raise argparse.ArgumentTypeError("set DeepSeek's model in DeepSeek Harness itself")
     return name, model
 
 
@@ -123,12 +124,19 @@ def _pick(names: list[str] | None) -> list[Provider]:
 
 
 def _scout(args: argparse.Namespace) -> int:
+    try:
+        models = load(args.settings)
+    except SettingsError as error:
+        _say(f"omniscout: {error}")
+        return 1
+    models.override("scouts", args.scout_model)
+    models.override("lead", args.lead_model)
     options = Options(
         scouts=args.scouts,
         links=args.links,
         rounds=args.rounds,
         timeout=args.timeout,
-        models=dict(args.model),
+        models=models,
         check_links=not args.no_check,
     )
     try:
@@ -147,9 +155,16 @@ def _scout(args: argparse.Namespace) -> int:
 
 
 def _doctor() -> int:
+    try:
+        models = load()
+    except SettingsError as error:
+        _say(f"omniscout: {error}")
+        return 1
     for provider in PROVIDERS.values():
         path = provider.path()
         note = f"; {provider.note}" if provider.note else ""
         state = f"installed at {path}. To sign in, {provider.login}{note}" if path else "missing"
         print(f"{provider.name:<9} {provider.tool:<17} {state}")
+    for role in ("scouts", "lead"):
+        print(f"models for {role}: {models.describe(role, list(PROVIDERS))}")
     return 0 if any(p.path() for p in PROVIDERS.values()) else 1

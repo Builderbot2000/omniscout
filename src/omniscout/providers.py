@@ -303,10 +303,15 @@ DSH_OFF = (
 
 
 def _build_dsh(prompt: str, schema: dict, workdir: Path, model: str | None, timeout: int) -> Call:
+    rows = [f"- id: {tool}\n  disabled: true\n" for tool in DSH_OFF]
     if model:
-        raise ProviderError("DeepSeek Harness takes its model from its own profile, not --model")
+        # A patch replaces the whole config of a row, so the provider has to be repeated.
+        rows.append(
+            "- id: agent-default-model\n  config:\n    provider: deepseek-official\n"
+            f"    model: {json.dumps(model)}\n"
+        )
     patch = workdir / "scout.yml"
-    patch.write_text("".join(f"- id: {t}\n  disabled: true\n" for t in DSH_OFF), encoding="utf-8")
+    patch.write_text("".join(rows), encoding="utf-8")
     args = ["--profile", "headless", "--patch", str(patch)]
     args += ["--permission-mode", "read-only", "--approval-policy", "never", "-"]
     return Call(args, _with_schema(prompt, schema))

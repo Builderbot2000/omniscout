@@ -82,10 +82,39 @@ def test_each_provider_sees_only_its_own_key(tools, tmp_path, monkeypatch):
     }
 
 
-def test_model_reaches_the_right_tool(tools, tmp_path):
-    scout(tmp_path, "--with", "gpt,claude", "--scouts", "2", "--model", "claude=sonnet")
-    for call in tools():
-        assert ("sonnet" in call["args"]) == (call["tool"] == "claude")
+def models_used(calls):
+    """Model per tool, for the first (planning) call and for the scouts."""
+
+    def model(call):
+        args = call["args"]
+        return args[args.index("--model") + 1] if "--model" in args else None
+
+    lead, *scouts = calls
+    return model(lead), {call["tool"]: model(call) for call in scouts}
+
+
+def test_scouts_get_a_cheaper_model_by_default(tools, tmp_path):
+    scout(tmp_path, "--with", "claude,gpt", "--scouts", "2")
+    assert models_used(tools()) == (None, {"claude": "sonnet", "codex": "gpt-6-luna"})
+
+
+def test_settings_file_and_flags_choose_models(tools, tmp_path):
+    settings = tmp_path / "settings.toml"
+    settings.write_text(
+        '[scouts]\nclaude = "haiku"\ngpt = "default"\ngemini = "g"\n[lead]\nclaude = "opus"\n'
+    )
+    chosen = ["--with", "claude,gpt,gemini", "--scouts", "3", "--settings", str(settings)]
+    scout(tmp_path, *chosen, "--scout-model", "gemini=flash")
+    assert models_used(tools()) == ("opus", {"claude": "haiku", "codex": None, "agy": "flash"})
+
+
+@pytest.mark.parametrize("text", ["[scout]\n", '[lead]\nbard = "x"\n', "[lead]\ngpt = 1\n", "["])
+def test_bad_settings_are_explained(tools, tmp_path, text, capsys):
+    settings = tmp_path / "settings.toml"
+    settings.write_text(text)
+    assert scout(tmp_path, "--settings", str(settings)) == 1
+    assert str(settings) in capsys.readouterr().err
+    assert tools() == []
 
 
 def test_example_page_becomes_a_profile_for_every_step(tools, tmp_path):
@@ -147,6 +176,13 @@ def test_progress_survives_a_narrow_console(tools, tmp_path):
     code = "from omniscout import cli; cli.main(['doctor']); cli._say('小説')"
     run = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True)
     assert run.returncode == 0, run.stderr
+
+
+def test_every_provider_follows_the_same_model_setting(tmp_path):
+    for provider in PROVIDERS.values():
+        call = provider.build("hi", {}, tmp_path, "chosen-model", 10)
+        written = "".join(f.read_text() for f in tmp_path.iterdir())
+        assert "chosen-model" in " ".join(call.args) + written, provider.name
 
 
 def test_missing_provider_is_named(tools, tmp_path, capsys):

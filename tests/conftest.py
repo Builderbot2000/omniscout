@@ -19,6 +19,9 @@ def tools(tmp_path, monkeypatch):
     log.touch()
     monkeypatch.setenv("PATH", str(bin_dir))
     monkeypatch.setenv("FAKE_LOG", str(log))
+    # Keep the developer's own settings files out of the tests.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
 
     def calls():
         return [json.loads(line) for line in log.read_text().splitlines()]

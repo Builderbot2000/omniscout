@@ -68,14 +68,37 @@ For a longer direction, write it in a file and pass `@direction.txt`.
 | `--scouts` | Scouts per round | 4 |
 | `--links` | Most links in the index | 30 |
 | `--rounds` | Most rounds; later ones only fill gaps | 2 |
-| `--model` | Model for one provider, such as `claude=sonnet`; repeatable, not for DeepSeek | the tool's own |
+| `--scout-model`, `--lead-model` | Model for one provider, such as `claude=haiku`; repeatable | see below |
+| `--settings` | Settings file to use | `omniscout.toml` here, then `~/.omniscout.toml` |
 | `--timeout` | Seconds one scout may take | 900 |
 | `--no-check` | Skip checking that links open | off |
 | `--out` | Where runs are saved | `runs` |
 
+### Models
+
+Scouts do nearly all the reading, so they use a cheaper model by default: Sonnet for Claude,
+GPT-6 Luna for GPT and DeepSeek Flash for DeepSeek. The lead, which studies examples, plans and
+looks for gaps in a few calls a run, uses each tool's own default model.
+
+The same settings work for every provider. To change them, create `omniscout.toml`:
+
+```toml
+[scouts]
+claude = "haiku"
+gpt = "gpt-6.2-sol"
+deepseek = "deepseek-flash"
+gemini = "..."  # names depend on your account: run `agy models`
+
+[lead]
+claude = "opus"
+```
+
+Write `"default"` to use a tool's own default. Gemini scouts do so until you choose a model.
+`omniscout doctor` shows the models in use, and each run records them in `brief.json`.
+
 Each run gets a folder with `index.md` to read, `index.json` for other programs, the brief, the
-profile if there is one, and what every scout brought back. The command prints only the number of links and the path, so
-another AI session can start a run without filling up its own memory.
+profile if there is one, and what every scout brought back. The command prints only the number of
+links and the path, so another AI session can start a run without filling up its own memory.
 
 ## How it works
 
