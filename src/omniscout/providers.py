@@ -191,7 +191,8 @@ CODEX_OFF = (
 def _build_codex(prompt: str, schema: dict, workdir: Path, model: str | None, timeout: int) -> Call:
     schema_file = workdir / "schema.json"
     schema_file.write_text(json.dumps(schema), encoding="utf-8")
-    args = ["exec", "--web-search", "live", "--sandbox", "read-only", "--skip-git-repo-check"]
+    # The config key works on older versions too; the --web-search flag does not.
+    args = ["exec", "-c", "web_search=live", "--sandbox", "read-only", "--skip-git-repo-check"]
     args += ["--ephemeral", "--ignore-user-config", "--ignore-rules", "--no-subagents"]
     for feature in CODEX_OFF:
         args += ["--disable", feature]
