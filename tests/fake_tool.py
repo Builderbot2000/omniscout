@@ -34,11 +34,13 @@ def finding(url, rating, title="A page"):
 
 
 if "Study the examples closely" in prompt:
+    purpose = os.environ.get("FAKE_NOT_EXAMPLES", "").split(",")
     opened = name not in os.environ.get("FAKE_BLIND", "").split(",")
     answer = {
         "examples": [
             {
                 "url": "https://example.com/shared/",
+                "is_example": "https://example.com/shared/" not in purpose,
                 "opened": opened,
                 "title": "Reference" if opened else "",
                 "creator": "Author",
@@ -46,7 +48,12 @@ if "Study the examples closely" in prompt:
                 "facts": ["31 chapters"],
                 "summary": "s",
                 "other_works": [],
-            }
+            },
+            *(
+                {"url": url, "is_example": False, "opened": False}
+                for url in purpose
+                if url and url != "https://example.com/shared/"
+            ),
         ],
         "essence": ["trust regained"],
         "incidental": [],
@@ -62,7 +69,12 @@ elif "You plan a web scouting run" in prompt:
         "skip": ["ads"],
         "freshness": "this year",
         "angles": [
-            {"name": f"Angle {n}", "focus": "x", "leave_to_others": "y"}
+            {
+                "name": f"Angle {n}",
+                "focus": "x",
+                "leave_to_others": "y",
+                "site_searches": json.loads(os.environ.get("FAKE_SEARCHES", "[]")),
+            }
             for n in range(1, count + 1)
         ],
     }
