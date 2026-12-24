@@ -60,6 +60,8 @@ omniscout scout "stories similar in spirit to https://ncode.syosetu.com/n9270jl/
 Omniscout first opens the example and builds a search profile from it: its tags, creator, length,
 story and tone, and how its site can be searched. Every scout then searches from that profile.
 
+Other links are fine too, such as a site to look on. Omniscout works out which ones are examples.
+
 For a longer direction, write it in a file and pass `@direction.txt`.
 
 | Option | Meaning | Default |
@@ -97,26 +99,37 @@ Write `"default"` to use a tool's own default. Gemini scouts do so until you cho
 `omniscout doctor` shows the models in use, and each run records them in `brief.json`.
 
 Each run gets a folder with `index.md` to read, `index.json` for other programs, the brief, the
-profile if there is one, and what every scout brought back. The command prints only the number of
-links and the path, so another AI session can start a run without filling up its own memory.
+profile if there is one, the site searches with their results, and what every scout brought back.
+The command prints only the number of links and the path, so another AI session can start a run
+without filling up its own memory.
 
 ## How it works
 
-1. If the direction links to examples, one provider studies them and builds a search profile.
+1. If the direction has links, one provider picks out the examples, studies them and builds a
+   search profile.
 2. One provider turns your direction into a brief and splits it into angles that differ in topic
    and in search strategy.
-3. Scouts take one angle each, in turn across the providers, and work at the same time in separate
+3. Some providers' tools cannot use a site's own search and filters. So the plan includes the
+   addresses of filtered searches, tag pages, feeds or open APIs on whichever sites suit the
+   direction, and Omniscout opens them itself and hands the results to the scouts. If some cannot
+   be read, it asks once for replacements.
+4. Scouts take one angle each, in turn across the providers, and work at the same time in separate
    processes. They choose and change their own strategy, such as rare tag combinations, a site's
    filters and sort orders, or a creator's other works. If one fails, another
    provider takes over its angle.
-4. If scouts report gaps, a second round may fill them.
-5. Omniscout merges the results without AI: it joins duplicates, ranks by rating and by how many
+5. If scouts report gaps, a second round may fill them.
+6. Omniscout merges the results without AI: it joins duplicates, ranks by rating and by how many
    scouts found the page, and checks that links open.
+
+Omniscout cannot open searches that need a sign-in, that only appear in a full browser, or that
+sit behind bot checks. It also follows each site's `robots.txt`. On those sites, scouts search with
+their own tools.
 
 ## Safety
 
 Web pages can contain text that tries to steer an AI. Scouts start in an empty folder, and each
 provider's keys are hidden from the others.
+Omniscout's own page opening refuses addresses on private networks.
 
 - **Claude Code** gets only web search and page reading.
 - **Codex** has its shell, apps and plugins off and runs in its read-only sandbox.

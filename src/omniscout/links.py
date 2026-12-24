@@ -46,12 +46,17 @@ class _PublicRedirects(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def open_public(url: str, user_agent: str, timeout: float):
+    """Open a public web address, refusing private ones on the way."""
+    _require_public(url)
+    request = urllib.request.Request(url, headers={"User-Agent": user_agent})
+    return urllib.request.build_opener(_PublicRedirects).open(request, timeout=timeout)
+
+
 def check(url: str, timeout: float = 15) -> tuple[str, str]:
     """Return ("ok" | "dead" | "unverified", reason)."""
     try:
-        _require_public(url)
-        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-        with urllib.request.build_opener(_PublicRedirects).open(request, timeout=timeout):
+        with open_public(url, USER_AGENT, timeout):
             return "ok", ""
     except _Refused as error:
         return "dead", str(error)

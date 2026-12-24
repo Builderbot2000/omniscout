@@ -9,8 +9,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from omniscout import index, links, prompts
+from omniscout import index, links, prompts, searches
 from omniscout.models import Models
 from omniscout.providers import Provider, ProviderError, stop_all
 
@@ -48,7 +49,9 @@ def scouting_run(
     models = {role: options.models.describe(role, names) for role in ("lead", "scouts")}
     say(f"Models for scouts: {models['scouts']}. For planning: {models['lead']}")
     examples = _example_urls(direction)
-    profile = _study(direction, examples, providers, options, say) if examples else None
+    profile = None
+    if examples:
+        profile, examples = _study(direction, examples, providers, options, say)
     say(f"Planning with {providers[0].tool}")
     prompt = prompts.plan(direction, profile, options.scouts, started.date())
     brief = _read_plan(_ask_any(providers, prompt, prompts.PLAN_SCHEMA, options), options.scouts)
@@ -61,14 +64,18 @@ def scouting_run(
     say(f"Looking for: {brief['looking_for']}")
 
     reports: list[index.Report] = []
+    searched: set[str] = set()
     for number in range(options.rounds):
         if number:
             angles = _next_angles(brief, profile, reports, providers, options)
             if not angles:
                 break
             say("Filling gaps from the first round")
+        shelves = _search_sites(
+            brief, angles, searched, providers, options, folder, len(reports), say
+        )
         reports += _send_scouts(
-            brief, profile, angles, providers, options, folder, len(reports), say
+            brief, profile, angles, shelves, providers, options, folder, len(reports), say
         )
 
     if all(report.error for report in reports):
@@ -88,10 +95,14 @@ def scouting_run(
 
 
 def _example_urls(direction: str) -> list[str]:
-    """The pages the person linked to, at most five."""
+    """The pages the person linked to that may be examples, at most five."""
     found = re.findall(r"https?://[!-;=?-~]+", direction)
     urls = [index.web_url(url.rstrip(".,;:!?'\")]}")) for url in found]
-    return list(dict.fromkeys(url for url in urls if url))[:5]
+    return list(dict.fromkeys(url for url in urls if url and not _is_api(url)))[:5]
+
+
+def _is_api(url: str) -> bool:
+    return (urlsplit(url).hostname or "").startswith("api.")
 
 
 def _study(
@@ -100,8 +111,11 @@ def _study(
     providers: list[Provider],
     options: Options,
     say: Callable[[str], None],
-) -> dict | None:
-    """Build a search profile from the examples, trying providers until one can open them."""
+) -> tuple[dict | None, list[str]]:
+    """Build a search profile, trying providers until one can open the examples.
+
+    Also returns the links that are examples, because a direction can link to other things too.
+    """
     prompt = prompts.profile(direction, urls)
     for provider in providers:
         say(f"Studying {len(urls)} linked page(s) with {provider.tool}")
@@ -113,14 +127,26 @@ def _study(
         except ProviderError as error:
             say(f"{provider.tool} could not study them: {error}")
             continue
+        others = _not_examples(answer)
+        examples = [url for url in urls if index.key(url) not in others]
+        if not examples:
+            say("The linked pages are not examples, so no profile is needed")
+            return None, []
         profile = _read_profile(answer)
         if profile:
             tags = sum(len(example["tags"]) for example in profile["examples"])
             say(f"Profile ready: {tags} tags, {len(profile['queries'])} searches to try")
-            return profile
+            return profile, examples
         say(f"{provider.tool} could not open them")
     say("Continuing without a profile")
-    return None
+    return None, urls
+
+
+def _not_examples(answer: dict) -> set[str]:
+    """Keys of the links that the study says are there for another reason."""
+    items = answer.get("examples") if isinstance(answer.get("examples"), list) else []
+    marked = [i for i in items if isinstance(i, dict) and i.get("is_example") is False]
+    return {index.key(url) for item in marked if (url := index.web_url(item.get("url")))}
 
 
 def _read_profile(answer: dict) -> dict | None:
@@ -133,6 +159,8 @@ def _read_profile(answer: dict) -> dict | None:
     examples = []
     for item in answer.get("examples") if isinstance(answer.get("examples"), list) else []:
         if not isinstance(item, dict) or item.get("opened") is not True:
+            continue
+        if item.get("is_example") is False:
             continue
         example = {k: index.clean(item.get(k), 1500) for k in ("url", "title", "creator")}
         example["summary"] = index.clean(item.get("summary"), 1500)
@@ -163,6 +191,7 @@ def _read_angles(value: object, limit: int) -> list[dict]:
     for item in value if isinstance(value, list) else []:
         if isinstance(item, dict) and index.clean(item.get("name")):
             angle = {k: index.clean(item.get(k)) for k in ("name", "focus", "leave_to_others")}
+            angle["site_searches"] = searches.read_plan(item.get("site_searches"))
             angles.append(angle)
     return angles[:limit]
 
@@ -205,10 +234,87 @@ def _next_angles(
     return _read_angles(answer.get("angles"), options.scouts)
 
 
+def _search_sites(
+    brief: dict,
+    angles: list[dict],
+    searched: set[str],
+    providers: list[Provider],
+    options: Options,
+    folder: Path,
+    done: int,
+    say: Callable[[str], None],
+) -> list[str]:
+    """Open each angle's searches and return what its scout is handed."""
+    for angle in angles:
+        # Two scouts with the same results would do the same work twice.
+        fresh = [s for s in angle["site_searches"] if index.key(s["address"]) not in searched]
+        angle["site_searches"] = list({index.key(s["address"]): s for s in fresh}.values())
+        searched |= {index.key(s["address"]) for s in fresh}
+    planned = [s for angle in angles for s in angle["site_searches"]]
+    if not planned:
+        return [""] * len(angles)
+
+    say(f"Opening {len(planned)} searches on the sites themselves")
+    pages = searches.open_all([s["address"] for s in planned])
+    failed = [
+        {**s, "problem": str(pages[s["address"]])}
+        for s in planned
+        if isinstance(pages[s["address"]], searches.SearchError)
+    ]
+    if failed:
+        say(f"{len(failed)} could not be read, so asking for replacements")
+        _replace_failed(brief, failed, angles, searched, providers, options)
+        added = [s for angle in angles for s in angle["site_searches"]]
+        pages |= searches.open_all([s["address"] for s in added if s["address"] not in pages])
+
+    shelves = []
+    (folder / "searches").mkdir(exist_ok=True)
+    for number, angle in enumerate(angles, done + 1):
+        opened = [(s, pages[s["address"]]) for s in angle["site_searches"]]
+        good = [(s, page) for s, page in opened if isinstance(page, str)]
+        shelves.append(searches.shelf(good))
+        if opened:
+            say(f"{len(good)} of {len(opened)} searches worked for {angle['name']}")
+            record = [
+                {**s, "problem": "" if isinstance(page, str) else str(page)} for s, page in opened
+            ]
+            name = f"{number:02}-{_slug(angle['name'])}.json"
+            _write(folder / "searches" / name, {"searches": record, "handed_over": shelves[-1]})
+    return shelves
+
+
+def _replace_failed(
+    brief: dict,
+    failed: list[dict],
+    angles: list[dict],
+    searched: set[str],
+    providers: list[Provider],
+    options: Options,
+) -> None:
+    """Ask once for searches that work instead, and add them to the same angles."""
+    try:
+        answer = _ask_any(providers, prompts.repair(brief, failed), prompts.REPAIR_SCHEMA, options)
+    except RunError:
+        return  # The scouts can still search for themselves.
+    items = answer.get("searches") if isinstance(answer.get("searches"), list) else []
+    waiting = {s["address"] for s in failed}
+    for item in items:
+        replaces = item.get("replaces") if isinstance(item, dict) else None
+        new = searches.read_plan([item])
+        if replaces not in waiting or not new or index.key(new[0]["address"]) in searched:
+            continue
+        waiting.remove(replaces)
+        searched.add(index.key(new[0]["address"]))
+        for angle in angles:
+            if replaces in [s["address"] for s in angle["site_searches"]]:
+                angle["site_searches"] += new
+
+
 def _send_scouts(
     brief: dict,
     profile: dict | None,
     angles: list[dict],
+    shelves: list[str],
     providers: list[Provider],
     options: Options,
     folder: Path,
@@ -220,7 +326,8 @@ def _send_scouts(
 
     def scout(position: int) -> index.Report:
         angle = angles[position]
-        prompt = prompts.scout(brief, profile, angle, per_scout, datetime.now().date())
+        today = datetime.now().date()
+        prompt = prompts.scout(brief, profile, angle, shelves[position], per_scout, today)
         # Start on this scout's own provider and fall back to one other.
         turn = (done + position) % len(providers)
         problems = []
