@@ -8,8 +8,8 @@ Omniscout starts each provider's own command-line tool, signed in as you. That m
 and Gemini runs can use the plan you already pay for.
 
 > [!NOTE]
-> This first version has been tested with stand-ins for the four tools, not yet with a signed-in
-> account of any provider. Expect to adjust details on the first real runs.
+> GPT and Claude scouts have worked together in a real run on Windows. Gemini and DeepSeek have
+> only been tested with stand-ins for their tools.
 
 ## Set up
 
@@ -21,6 +21,8 @@ You need Python 3.11 or newer and at least one of these:
 | `claude` | [Claude Code](https://code.claude.com/docs) (`claude`) | run `claude` once | Claude plan |
 | `gemini` | [Antigravity CLI](https://antigravity.google/docs/cli/headless/) (`agy`) | run `agy` once | Google plan |
 | `deepseek` | [DeepSeek Harness](https://deepseek.com/harness) (`dsh`) | set `DEEPSEEK_API_KEY` | API credit |
+
+On Windows, the Codex desktop app is enough: Omniscout finds the tool inside it.
 
 DeepSeek Harness asks for Node.js 24.22 or newer: `npm install -g @deepseek-ai/dsh`.
 
@@ -49,6 +51,15 @@ omniscout scout "small workshops that still make mechanical calculators"
 omniscout scout "new ideas in tidal power" --with gpt,claude --scouts 6 --links 40
 ```
 
+If you have an example of what you want, put its link in the direction:
+
+```sh
+omniscout scout "stories similar in spirit to https://ncode.syosetu.com/n9270jl/"
+```
+
+Omniscout first opens the example and builds a search profile from it: its tags, creator, length,
+story and tone, and how its site can be searched. Every scout then searches from that profile.
+
 For a longer direction, write it in a file and pass `@direction.txt`.
 
 | Option | Meaning | Default |
@@ -62,17 +73,21 @@ For a longer direction, write it in a file and pass `@direction.txt`.
 | `--no-check` | Skip checking that links open | off |
 | `--out` | Where runs are saved | `runs` |
 
-Each run gets a folder with `index.md` to read, `index.json` for other programs, the brief, and
-what every scout brought back. The command prints only the number of links and the path, so
+Each run gets a folder with `index.md` to read, `index.json` for other programs, the brief, the
+profile if there is one, and what every scout brought back. The command prints only the number of links and the path, so
 another AI session can start a run without filling up its own memory.
 
 ## How it works
 
-1. One provider turns your direction into a brief and splits it into angles that do not overlap.
-2. Scouts take one angle each, in turn across the providers, and work at the same time in separate
-   processes. If one fails, another provider takes over its angle.
-3. If scouts report gaps, a second round may fill them.
-4. Omniscout merges the results without AI: it joins duplicates, ranks by rating and by how many
+1. If the direction links to examples, one provider studies them and builds a search profile.
+2. One provider turns your direction into a brief and splits it into angles that differ in topic
+   and in search strategy.
+3. Scouts take one angle each, in turn across the providers, and work at the same time in separate
+   processes. They choose and change their own strategy, such as rare tag combinations, a site's
+   filters and sort orders, or a creator's other works. If one fails, another
+   provider takes over its angle.
+4. If scouts report gaps, a second round may fill them.
+5. Omniscout merges the results without AI: it joins duplicates, ranks by rating and by how many
    scouts found the page, and checks that links open.
 
 ## Safety

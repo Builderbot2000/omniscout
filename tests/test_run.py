@@ -11,6 +11,7 @@ import pytest
 from omniscout import links
 from omniscout.cli import main
 from omniscout.providers import PROVIDERS, ProviderError, extract_json
+from omniscout.run import _example_urls
 
 
 def scout(tmp_path, *extra):
@@ -85,6 +86,51 @@ def test_model_reaches_the_right_tool(tools, tmp_path):
     scout(tmp_path, "--with", "gpt,claude", "--scouts", "2", "--model", "claude=sonnet")
     for call in tools():
         assert ("sonnet" in call["args"]) == (call["tool"] == "claude")
+
+
+def test_example_page_becomes_a_profile_for_every_step(tools, tmp_path):
+    direction = "works like this:\nhttps://example.com/shared?\n"
+    out = str(tmp_path / "runs")
+    assert main(["scout", direction, "--no-check", "--with", "gpt,claude", "--out", out]) == 0
+    study, *rest = tools()
+    assert "https://example.com/shared" in study["prompt"]
+    assert len(rest) == 5
+    assert all("rare-tag" in call["prompt"] for call in rest)
+    folder = only_run(tmp_path)
+    assert json.loads((folder / "profile.json").read_text())["essence"] == ["trust regained"]
+    # The example itself is never offered back.
+    links_found = json.loads((folder / "index.json").read_text())["links"]
+    assert "Shared page" not in [link["title"] for link in links_found]
+
+
+def test_another_provider_studies_what_the_first_cannot_open(tools, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_BLIND", "codex")
+    out = str(tmp_path / "runs")
+    args = ["scout", "like https://example.com/a", "--no-check", "--with", "gpt,claude"]
+    assert main([*args, "--out", out]) == 0
+    assert [c["tool"] for c in tools()[:2]] == ["codex", "claude"]
+    assert (only_run(tmp_path) / "profile.json").exists()
+
+
+def test_run_goes_on_without_a_profile(tools, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_BLIND", "claude")
+    out = str(tmp_path / "runs")
+    args = ["scout", "like https://example.com/a", "--no-check", "--with", "claude"]
+    assert main([*args, "--out", out]) == 0
+    assert not (only_run(tmp_path) / "profile.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("text", "urls"),
+    [
+        ("this:\nhttps://a.com/n1/\n?", ["https://a.com/n1/"]),
+        ("like (https://a.com/x), or <https://b.com/y>.", ["https://a.com/x", "https://b.com/y"]),
+        ("これhttps://a.com/n1/みたいな作品", ["https://a.com/n1/"]),
+        ("no links here", []),
+    ],
+)
+def test_finds_example_links(text, urls):
+    assert _example_urls(text) == urls
 
 
 def test_direction_from_a_file(tools, tmp_path):

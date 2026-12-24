@@ -100,12 +100,15 @@ def read_report(answer: dict, angle: str, provider: str) -> Report:
     return report
 
 
-def merge(reports: list[Report]) -> list[Entry]:
+def merge(reports: list[Report], leave_out: list[str] | None = None) -> list[Entry]:
+    skip = {key(url) for url in leave_out or []}
     entries: dict[str, Entry] = {}
     for report in reports:
         finder = f"{report.provider}: {report.angle}"
         for item in report.findings:
             page = key(item["url"])
+            if page in skip:
+                continue
             known = entries.get(page)
             if known is None:
                 entries[page] = Entry(**item, angle=report.angle, found_by=[finder])

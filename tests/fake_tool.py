@@ -33,7 +33,27 @@ def finding(url, rating, title="A page"):
     }
 
 
-if "You plan a web scouting run" in prompt:
+if "Study the examples closely" in prompt:
+    opened = name not in os.environ.get("FAKE_BLIND", "").split(",")
+    answer = {
+        "examples": [
+            {
+                "url": "https://example.com/shared/",
+                "opened": opened,
+                "title": "Reference" if opened else "",
+                "creator": "Author",
+                "tags": ["rare-tag"],
+                "facts": ["31 chapters"],
+                "summary": "s",
+                "other_works": [],
+            }
+        ],
+        "essence": ["trust regained"],
+        "incidental": [],
+        "site_search": ["order=new"],
+        "queries": ["rare-tag trust"],
+    }
+elif "You plan a web scouting run" in prompt:
     count = int(prompt.split("exactly ")[1].split()[0])
     answer = {
         "title": "Tiny robots",

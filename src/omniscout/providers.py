@@ -15,6 +15,7 @@ import subprocess
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -43,9 +44,11 @@ class Provider:
     # Keys only this provider may see. They are removed from every other provider's environment.
     keys: tuple[str, ...] = ()
     note: str = ""
+    # Where else to look when the tool is not on PATH.
+    find: Callable[[], str | None] = lambda: None
 
     def path(self) -> str | None:
-        return shutil.which(self.binary)
+        return shutil.which(self.binary) or self.find()
 
     def ask(self, prompt: str, schema: dict, *, model: str | None = None, timeout: int) -> dict:
         path = self.path()
@@ -165,6 +168,29 @@ def _load(text: str) -> dict:
     if not isinstance(value, dict):
         raise ProviderError(f"unexpected output: {_tail(text)}")
     return value
+
+
+@cache
+def _codex_in_windows_app() -> str | None:
+    """The Codex desktop app carries the tool, in a folder whose name changes with each update."""
+    if os.name != "nt":
+        return None
+    ask = "(Get-AppxPackage OpenAI.Codex).InstallLocation"
+    try:
+        answer = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ask],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    for folder in answer.stdout.splitlines():
+        tool = Path(folder.strip()) / "app" / "resources" / "codex.exe"
+        if folder.strip() and tool.is_file():
+            return str(tool)
+    return None
 
 
 def _with_schema(prompt: str, schema: dict) -> str:
@@ -301,6 +327,7 @@ PROVIDERS: dict[str, Provider] = {
             parse=_parse_codex,
             login="run `codex login` and choose Sign in with ChatGPT",
             keys=("OPENAI_API_KEY", "CODEX_API_KEY"),
+            find=_codex_in_windows_app,
         ),
         Provider(
             name="claude",
