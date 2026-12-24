@@ -2,6 +2,8 @@
 
 import json
 import os
+import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -11,8 +13,7 @@ args = sys.argv[1:]
 prompt = args[args.index("-p") + 1] if name == "agy" else sys.stdin.read()
 
 with open(os.environ["FAKE_LOG"], "a") as log:
-    keys = sorted(k for k in os.environ if k.endswith("_API_KEY"))
-    log.write(json.dumps({"tool": name, "args": args, "prompt": prompt, "keys": keys}) + "\n")
+    log.write(json.dumps({"tool": name, "args": args, "prompt": prompt}) + "\n")
 
 if name in os.environ.get("FAKE_HANG", "").split(","):
     time.sleep(60)
@@ -25,6 +26,7 @@ def finding(url, rating, title="A page"):
     return {
         "url": url,
         "title": title,
+        "synopsis": "A robot wakes up.",
         "why": "Fits.",
         "source": "Someone",
         "published": "2026-12-01",
@@ -33,7 +35,9 @@ def finding(url, rating, title="A page"):
     }
 
 
-if "Study the examples closely" in prompt:
+if "Learn how each one can be" in prompt:
+    answer = {"sites": json.loads(os.environ.get("FAKE_SITES", "[]"))}
+elif "Study the examples closely" in prompt:
     purpose = os.environ.get("FAKE_NOT_EXAMPLES", "").split(",")
     opened = name not in os.environ.get("FAKE_BLIND", "").split(",")
     answer = {
@@ -80,10 +84,9 @@ elif "You plan a web scouting run" in prompt:
     }
 elif "Suggest a working replacement" in prompt:
     answer = {"searches": json.loads(os.environ.get("FAKE_REPAIRS", "[]"))}
-elif "finished a first round" in prompt:
-    answer = {"angles": [{"name": "Gap angle", "focus": "gap", "leave_to_others": ""}]}
 else:
-    answer = {
+    command, ticket = re.search(r'"([^"]+)" -P -m omniscout add "([^"]+)"', prompt).groups()
+    finds = {
         "findings": [
             finding("https://www.example.com/shared/?utm_source=x", 4, "Shared page"),
             finding(f"https://example.com/{name}", 3),
@@ -91,6 +94,17 @@ else:
         "could_not_open": [{"url": "https://example.org/wall", "reason": "paywall"}],
         "gaps": ["videos"] if os.environ.get("FAKE_GAPS") else [],
     }
+    Path("finds.json").write_text(json.dumps(finds))
+    added = subprocess.run(
+        [command, "-P", "-m", "omniscout", "add", ticket, "finds.json"], capture_output=True
+    )
+    broken = json.loads(os.environ.get("FAKE_BROKEN", "[]"))
+    answer = {
+        "could_add": added.returncode == 0,
+        "issues": [{"kind": "broken_search", **item} for item in broken],
+    }
+    if added.returncode:
+        answer["issues"] = [{"kind": "tool", "address": "", "problem": added.stderr.decode()}]
 
 text = json.dumps(answer)
 if name == "codex":

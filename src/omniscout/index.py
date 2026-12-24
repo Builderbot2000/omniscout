@@ -18,7 +18,6 @@ class Report:
     findings: list[dict] = field(default_factory=list)
     could_not_open: list[dict] = field(default_factory=list)
     gaps: list[str] = field(default_factory=list)
-    error: str = ""
 
 
 @dataclass
@@ -33,6 +32,7 @@ class Entry:
     angle: str
     found_by: list[str]
     unverified: str = ""
+    synopsis: str = ""
 
     @property
     def rank(self) -> tuple:
@@ -91,6 +91,7 @@ def read_report(answer: dict, angle: str, provider: str) -> Report:
             rating = 1
         fields = {k: clean(item.get(k)) for k in ("title", "why", "source", "published", "kind")}
         fields["title"] = fields["title"] or url
+        fields["synopsis"] = clean(item.get("synopsis"), 900)
         report.findings.append({"url": url, **fields, "rating": rating})
     for item in _items(answer.get("could_not_open")):
         url = web_url(item.get("url")) if isinstance(item, dict) else None
@@ -115,9 +116,12 @@ def merge(reports: list[Report], leave_out: list[str] | None = None) -> list[Ent
                 continue
             if finder not in known.found_by:
                 known.found_by.append(finder)
+            synopsis = known.synopsis or item.get("synopsis", "")
             if item["rating"] > known.rating:
                 found_by = known.found_by
-                entries[page] = Entry(**item, angle=report.angle, found_by=found_by)
+                synopsis = item.get("synopsis") or synopsis
+                known = entries[page] = Entry(**item, angle=report.angle, found_by=found_by)
+            known.synopsis = synopsis
     return sorted(entries.values(), key=lambda entry: entry.rank)
 
 
@@ -138,11 +142,16 @@ def _text(value: str) -> str:
     return re.sub(r"([\\`*_\[\]<>|#!~&])", r"\\\1", value)
 
 
+def address(url: str) -> str:
+    """The URL as it is written in a page."""
+    return quote(url, safe=":/?#[]@!$&()*+,;=%~-._'")
+
+
 def _link(title: str, url: str) -> str:
-    return f"[{_text(title)}](<{quote(url, safe=':/?#[]@!$&()*+,;=%~-._' + chr(39))}>)"
+    return f"[{_text(title)}](<{address(url)}>)"
 
 
-def render(brief: dict, entries: list[Entry], missed: list[dict], reports: list[Report]) -> str:
+def render(brief: dict, entries: list[Entry], missed: list[dict]) -> str:
     lines = [f"# {_text(brief['title'])}", "", _text(brief["looking_for"]), ""]
     grouped: dict[str, list[Entry]] = {}
     for entry in entries:
@@ -152,7 +161,8 @@ def render(brief: dict, entries: list[Entry], missed: list[dict], reports: list[
         for entry in group:
             details = [f"{entry.rating}/5", entry.kind, entry.source, entry.published]
             lines.append(f"- **{_link(entry.title, entry.url)}**  ")
-            lines.append(f"  {_text(entry.why)}  " if entry.why else "  No reason given.  ")
+            about = entry.synopsis or entry.why
+            lines.append(f"  {_text(about)}  " if about else "  No synopsis given.  ")
             lines.append("  " + " · ".join(_text(d) for d in details if d) + "  ")
             lines.append(f"  Found by {_text('; '.join(entry.found_by))}")
             if entry.unverified:
@@ -163,13 +173,9 @@ def render(brief: dict, entries: list[Entry], missed: list[dict], reports: list[
     if missed:
         lines += ["## Could not be opened", ""]
         lines += [f"- {_link(m['url'], m['url'])}: {_text(m['reason'])}" for m in missed] + [""]
-    failed = [r for r in reports if r.error]
-    if failed:
-        lines += ["## Scouts that failed", ""]
-        lines += [f"- {_text(f'{r.provider}: {r.angle}')}: {_text(r.error)}" for r in failed]
-        lines.append("")
     return "\n".join(lines)
 
 
 def as_data(brief: dict, entries: list[Entry], missed: list[dict]) -> dict:
-    return {"brief": brief, "links": [asdict(e) for e in entries], "could_not_open": missed}
+    links = [asdict(e) for e in entries]
+    return {"brief": brief, "links": links, "could_not_open": missed}

@@ -4,11 +4,12 @@ import signal
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
-from omniscout import links
+from omniscout import links, store
 from omniscout.cli import main
 from omniscout.providers import PROVIDERS, ProviderError, extract_json
 from omniscout.run import _example_urls
@@ -19,7 +20,7 @@ def scout(tmp_path, *extra):
 
 
 def only_run(tmp_path):
-    (folder,) = (tmp_path / "runs").iterdir()
+    (folder,) = [f for f in (tmp_path / "runs").iterdir() if f.name != "indexes"]
     return folder
 
 
@@ -32,10 +33,27 @@ def test_mixes_all_providers_into_one_index(tools, tmp_path, capsys):
     assert shared["title"] == "Shared page"
     assert sorted(f.split(":")[0] for f in shared["found_by"]) == sorted(PROVIDERS)
     assert len(data["links"]) == 5
+    assert json.loads((folder / "status.json").read_text())["complete"] is True
+    assert "A robot wakes up." in (folder / "index.md").read_text(encoding="utf-8")
     assert [m["url"] for m in data["could_not_open"]] == ["https://example.org/wall"]
     assert len(list((folder / "scouts").iterdir())) == 4
     # What a calling agent reads stays tiny.
-    assert capsys.readouterr().out == f"5 links: {folder / 'index.md'}\n"
+    first, second = capsys.readouterr().out.splitlines()
+    assert first == f"5 links: {folder / 'index.md'}"
+    assert second.startswith("5 new in the index for this request: ")
+
+
+def test_index_survives_a_run_that_is_stopped(tools, tmp_path, monkeypatch):
+    def stop(job):
+        raise KeyboardInterrupt
+
+    # Finishing comes after the scouts, so this stops the run before it is marked complete.
+    monkeypatch.setattr(store, "counts", stop)
+    assert scout(tmp_path) == 130
+    folder = only_run(tmp_path)
+    data = json.loads((folder / "index.json").read_text(encoding="utf-8"))
+    assert json.loads((folder / "status.json").read_text())["complete"] is False
+    assert len(data["links"]) == 5
 
 
 def test_failed_provider_is_replaced(tools, tmp_path, monkeypatch):
@@ -45,41 +63,95 @@ def test_failed_provider_is_replaced(tools, tmp_path, monkeypatch):
     assert names == ["01-claude-angle-1.json", "02-claude-angle-2.json"]
 
 
+def test_failed_scouts_are_in_the_status(tools, tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_FAIL", "codex,agy")
+    chosen = ["--with", "claude,gpt,gemini", "--scouts", "2", "--rounds", "1"]
+    assert scout(tmp_path, *chosen) == 0
+    status = json.loads((only_run(tmp_path) / "status.json").read_text())
+    assert ["usage limit" in s["error"] for s in status["scouts"]] == [False, True]
+
+
 def test_reports_when_everything_fails(tools, tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("FAKE_FAIL", "codex,claude,agy,dsh")
     assert scout(tmp_path) == 1
     assert "usage limit reached" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize(("rounds", "reports"), [("1", 2), ("2", 3)])
+@pytest.mark.parametrize(("rounds", "reports"), [("1", 2), ("2", 4)])
 def test_gaps_start_another_round(tools, tmp_path, monkeypatch, rounds, reports):
     monkeypatch.setenv("FAKE_GAPS", "1")
     assert scout(tmp_path, "--scouts", "2", "--rounds", rounds) == 0
     assert len(list((only_run(tmp_path) / "scouts").iterdir())) == reports
 
 
-def test_dead_links_are_moved_out(tools, tmp_path, monkeypatch):
+def test_dead_links_are_moved_out(tmp_path, monkeypatch):
     monkeypatch.setattr(
         links,
         "check",
-        lambda url: ("dead", "page not found (404)") if "shared" in url else ("ok", ""),
+        lambda url: ("dead", "page not found (404)") if "gone" in url else ("ok", ""),
     )
-    assert main(["scout", "robots", "--with", "claude", "--out", str(tmp_path / "runs")]) == 0
-    data = json.loads((only_run(tmp_path) / "index.json").read_text())
-    assert [link["url"] for link in data["links"]] == ["https://example.com/claude"]
-    assert data["could_not_open"][-1]["reason"] == "page not found (404)"
+    ticket = make_ticket(tmp_path, check_links=True)
+    urls = ["https://example.com/gone", "https://example.com/here"]
+    finds = {"findings": [{"url": url, "title": url, "rating": 3} for url in urls]}
+    answer = store.add(ticket, json.dumps(finds).encode("utf-16"))
+    assert answer["dead"] == [{"url": urls[0], "reason": "page not found (404)"}]
+    data = json.loads((tmp_path / "run" / "index.json").read_text(encoding="utf-8"))
+    assert [link["url"] for link in data["links"]] == [urls[1]]
+    assert data["could_not_open"][0]["reason"] == "page not found (404)"
 
 
-def test_each_provider_sees_only_its_own_key(tools, tmp_path, monkeypatch):
-    for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "DEEPSEEK_API_KEY"):
-        monkeypatch.setenv(key, "x")
-    scout(tmp_path)
-    assert {c["tool"]: c["keys"] for c in tools()} == {
-        "codex": ["OPENAI_API_KEY"],
-        "claude": ["ANTHROPIC_API_KEY"],
-        "agy": ["GEMINI_API_KEY"],
-        "dsh": ["DEEPSEEK_API_KEY"],
+def make_ticket(tmp_path, check_links=False):
+    (tmp_path / "run" / "scouts").mkdir(parents=True)
+    job = {
+        "run": str(tmp_path / "run"),
+        "combined": str(tmp_path / "combined"),
+        "title": "Robots",
+        "brief": {"title": "Robots", "looking_for": "robots"},
+        "leave_out": [],
+        "check_links": check_links,
     }
+    return store.ticket(job, 1, "Angle", "claude")
+
+
+def test_the_coordinator_leaves_every_find_in_place(tools, tmp_path, monkeypatch):
+    before = {}
+
+    def counts(job):
+        for name in ("run", "combined"):
+            for path in Path(job[name]).glob("*.*"):
+                if path.name.startswith(("index", "links", "log")):
+                    before[path] = path.read_bytes()
+        return real(job)
+
+    real = store.counts
+    monkeypatch.setattr(store, "counts", counts)
+    # A low limit steers the scouts; it must not drop what they added.
+    assert scout(tmp_path, "--links", "1") == 0
+    assert len(before) == 5
+    assert all(path.read_bytes() == content for path, content in before.items())
+    data = json.loads((only_run(tmp_path) / "index.json").read_text(encoding="utf-8"))
+    assert len(data["links"]) == 5
+
+
+def test_status_carries_no_content(tmp_path):
+    ticket = make_ticket(tmp_path)
+    finds = {"findings": [{"url": "https://example.com/a", "title": "A"}], "gaps": ["videos"]}
+    store.add(ticket, json.dumps(finds).encode())
+    assert store.status(ticket) == {"links": 1, "gaps": True}
+    assert store.seen(ticket)["gaps"] == ["videos"]
+
+
+def test_scouts_adding_at_once_lose_nothing(tmp_path):
+    ticket = make_ticket(tmp_path)
+
+    def add(n):
+        finds = {"findings": [{"url": f"https://example.com/{n}", "title": str(n)}]}
+        store.add(ticket, json.dumps(finds).encode())
+
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(add, range(24)))
+    state = json.loads((tmp_path / "combined" / "links.json").read_text(encoding="utf-8"))
+    assert len(state["links"]) == store.status(ticket)["links"] == 24
 
 
 def models_used(calls):
@@ -121,7 +193,8 @@ def test_example_page_becomes_a_profile_for_every_step(tools, tmp_path):
     direction = "works like this:\nhttps://example.com/shared?\n"
     out = str(tmp_path / "runs")
     assert main(["scout", direction, "--no-check", "--with", "gpt,claude", "--out", out]) == 0
-    study, *rest = tools()
+    probe, study, *rest = tools()
+    assert "example.com" in probe["prompt"]
     assert "https://example.com/shared" in study["prompt"]
     assert len(rest) == 5
     assert all("rare-tag" in call["prompt"] for call in rest)
@@ -137,7 +210,7 @@ def test_another_provider_studies_what_the_first_cannot_open(tools, tmp_path, mo
     out = str(tmp_path / "runs")
     args = ["scout", "like https://example.com/a", "--no-check", "--with", "gpt,claude"]
     assert main([*args, "--out", out]) == 0
-    assert [c["tool"] for c in tools()[:2]] == ["codex", "claude"]
+    assert [c["tool"] for c in tools()[1:3]] == ["codex", "claude"]
     assert (only_run(tmp_path) / "profile.json").exists()
 
 

@@ -1,4 +1,8 @@
-"""One scouting run: plan, scout, fill gaps, merge."""
+"""One scouting run: plan, send scouts, deal with their technical problems.
+
+This is the coordinator. Scouts write to the index themselves, through `store`. Nothing here may
+read what they found, or revise or delete what they added.
+"""
 
 from __future__ import annotations
 
@@ -11,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from omniscout import index, links, prompts, searches
+from omniscout import index, prompts, searches, shared, sites, store
 from omniscout.models import Models
 from omniscout.providers import Provider, ProviderError, stop_all
 
@@ -28,6 +32,89 @@ class Options:
     timeout: int = 900
     models: Models = field(default_factory=Models)
     check_links: bool = True
+    # Names the index this run adds to; empty to go by the direction's text.
+    name: str = ""
+    sites: Path = field(default_factory=lambda: Path.home() / ".omniscout" / "sites")
+
+
+class Sites:
+    """What is known about searching sites, probing each at most once a run."""
+
+    def __init__(
+        self,
+        direction: str,
+        providers: list[Provider],
+        options: Options,
+        say: Callable[[str], None],
+    ):
+        self.direction, self.providers, self.options, self.say = direction, providers, options, say
+        self.records = sites.load(options.sites)
+        self.probed: set[str] = set()
+
+    def known(self) -> list[dict]:
+        return list(self.records.values())
+
+    def learn(self, addresses: list[str]) -> bool:
+        """Probe the sites among these that nothing is known about. True if any was learned."""
+        wanted = {sites.name(url) for url in addresses} - set(self.records) - {""}
+        return self._probe(sorted(wanted - self.probed), [])
+
+    def relearn(self, wrong: list[dict]) -> None:
+        """Probe again the sites whose searches went wrong."""
+        problems: dict[str, list[str]] = {}
+        for search in wrong:
+            if site := sites.name(search["address"]):
+                problems.setdefault(site, []).append(f"{search['address']}: {search['problem']}")
+        wanted = sorted(set(problems) - self.probed)
+        for site in wanted:
+            if record := self.records.pop(site, None):
+                sites.mark_wrong(self.options.sites, record, problems[site])
+        self._probe(wanted, [p for site in wanted for p in problems[site]])
+
+    def _probe(self, wanted: list[str], problems: list[str]) -> bool:
+        if not wanted:
+            return False
+        self.probed |= set(wanted)
+        self.say(f"Learning how to search {', '.join(wanted)}")
+        learned = False
+        for _ in range(2):  # A second try is told why the first did not hold up.
+            prompt = prompts.probe(self.direction, wanted, problems)
+            try:
+                answer = _ask_any(self.providers, prompt, prompts.PROBE_SCHEMA, self.options)
+            except RunError as error:
+                self.say(f"Could not probe: {error}")
+                break
+            failed = []
+            for record in sites.read_probe(answer, datetime.now().date()):
+                if record["site"] not in wanted:
+                    continue
+                problem = sites.test(record)
+                if problem:
+                    failed.append(f"{record['site']}: {problem}")
+                    continue
+                sites.save(self.options.sites, record)
+                self.records[record["site"]] = record
+                learned = True
+                self.say(f"Saved how to search {record['site']}")
+            if not failed:
+                break
+            for problem in failed:
+                self.say(f"The rules did not hold up for {problem}")
+            wanted = [site for site in wanted if site not in self.records]
+            problems = problems + failed
+        return learned
+
+
+@dataclass
+class Status:
+    """All the coordinator learns about one scout: no page, title or note it came across."""
+
+    angle: str
+    provider: str
+    links: int = 0
+    gaps: bool = False
+    error: str = ""
+    issues: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -35,6 +122,8 @@ class Result:
     folder: Path
     links: int
     failed: int
+    index: Path
+    new: int
 
 
 def scouting_run(
@@ -48,13 +137,23 @@ def scouting_run(
     names = [provider.name for provider in providers]
     models = {role: options.models.describe(role, names) for role in ("lead", "scouts")}
     say(f"Models for scouts: {models['scouts']}. For planning: {models['lead']}")
+    known = Sites(direction, providers, options, say)
+    known.learn(_links(direction))
     examples = _example_urls(direction)
     profile = None
     if examples:
-        profile, examples = _study(direction, examples, providers, options, say)
-    say(f"Planning with {providers[0].tool}")
-    prompt = prompts.plan(direction, profile, options.scouts, started.date())
-    brief = _read_plan(_ask_any(providers, prompt, prompts.PLAN_SCHEMA, options), options.scouts)
+        profile, examples = _study(direction, examples, providers, options, known, say)
+
+    def plan() -> dict:
+        say(f"Planning with {providers[0].tool}")
+        prompt = prompts.plan(direction, profile, options.scouts, started.date(), known.known())
+        answer = _ask_any(providers, prompt, prompts.PLAN_SCHEMA, options)
+        return _read_plan(answer, options.scouts)
+
+    brief = plan()
+    # The planner can pick sites the direction never linked to. Plan again once they are known.
+    if known.learn([s["address"] for a in brief["angles"] for s in a["site_searches"]]):
+        brief = plan()
     angles = brief.pop("angles")
 
     folder = _new_folder(out, started, brief["title"])
@@ -62,43 +161,71 @@ def scouting_run(
     if profile:
         _write(folder / "profile.json", profile)
     say(f"Looking for: {brief['looking_for']}")
+    combined = shared.folder_for(out, direction, options.name).resolve()
+    job = {
+        "run": str(folder),
+        "combined": str(combined),
+        "title": options.name or brief["title"],
+        "brief": brief,
+        "leave_out": examples,
+        "check_links": options.check_links,
+    }
+    combined.mkdir(parents=True, exist_ok=True)
+    say(f"Scouts add to the index as they work: {combined / 'index.md'}")
 
-    reports: list[index.Report] = []
+    done: list[Status] = []
+
+    def record(complete: bool) -> None:
+        scouts = [asdict(status) for status in done]
+        _write(folder / "status.json", {"complete": complete, "scouts": scouts})
+
+    record(complete=False)
     searched: set[str] = set()
     for number in range(options.rounds):
         if number:
-            angles = _next_angles(brief, profile, reports, providers, options)
+            angles = _retries(angles, done[-len(angles) :])
             if not angles:
                 break
-            say("Filling gaps from the first round")
+            say("Sending scouts back to angles that failed or left gaps")
         shelves = _search_sites(
-            brief, angles, searched, providers, options, folder, len(reports), say
+            brief, angles, searched, providers, options, known, folder, len(done), say
         )
-        reports += _send_scouts(
-            brief, profile, angles, shelves, providers, options, folder, len(reports), say
+        found = _send_scouts(
+            brief, profile, angles, shelves, providers, options, known, job, len(done), say
         )
+        done += found
+        issues = [issue for status in found for issue in status.issues]
+        record(complete=False)
+        known.relearn([i for i in issues if i["kind"] == "broken_search"])
 
-    if all(report.error for report in reports):
-        reasons = "; ".join(sorted({f"{r.provider}: {r.error}" for r in reports}))
+    if all(status.error for status in done) and not any(status.links for status in done):
+        reasons = "; ".join(sorted({f"{s.provider}: {s.error}" for s in done}))
         raise RunError(f"every scout failed. {reasons}")
 
-    entries = index.merge(reports, leave_out=examples)
-    missed = index.unopened(reports, entries)
-    if options.check_links:
-        entries, dead = _drop_dead(entries, options.links)
-        missed += dead
-    entries = entries[: options.links]
-    _write(folder / "index.json", index.as_data(brief, entries, missed))
-    page = index.render(brief, entries, missed, reports)
-    (folder / "index.md").write_text(page, encoding="utf-8")
-    return Result(folder, len(entries), sum(bool(r.error) for r in reports))
+    counts = store.counts(job)
+    record(complete=True)
+    failed = sum(bool(s.error) for s in done)
+    return Result(folder, counts["links"], failed, combined / "index.md", counts["new"])
+
+
+def _retries(angles: list[dict], statuses: list[Status]) -> list[dict]:
+    """The angles worth a second scout, told what went wrong technically the first time."""
+    return [
+        {**angle, "site_searches": [], "earlier_problems": status.issues}
+        for angle, status in zip(angles, statuses, strict=True)
+        if status.error or status.gaps
+    ]
+
+
+def _links(direction: str) -> list[str]:
+    found = re.findall(r"https?://[!-;=?-~]+", direction)
+    urls = [index.web_url(url.rstrip(".,;:!?'\")]}")) for url in found]
+    return list(dict.fromkeys(url for url in urls if url))
 
 
 def _example_urls(direction: str) -> list[str]:
     """The pages the person linked to that may be examples, at most five."""
-    found = re.findall(r"https?://[!-;=?-~]+", direction)
-    urls = [index.web_url(url.rstrip(".,;:!?'\")]}")) for url in found]
-    return list(dict.fromkeys(url for url in urls if url and not _is_api(url)))[:5]
+    return [url for url in _links(direction) if not _is_api(url)][:5]
 
 
 def _is_api(url: str) -> bool:
@@ -110,13 +237,14 @@ def _study(
     urls: list[str],
     providers: list[Provider],
     options: Options,
+    known: Sites,
     say: Callable[[str], None],
 ) -> tuple[dict | None, list[str]]:
     """Build a search profile, trying providers until one can open the examples.
 
     Also returns the links that are examples, because a direction can link to other things too.
     """
-    prompt = prompts.profile(direction, urls)
+    prompt = prompts.profile(direction, urls, known.known())
     for provider in providers:
         say(f"Studying {len(urls)} linked page(s) with {provider.tool}")
         try:
@@ -214,32 +342,13 @@ def _read_plan(answer: dict, scouts: int) -> dict:
     }
 
 
-def _next_angles(
-    brief: dict,
-    profile: dict | None,
-    reports: list[index.Report],
-    providers: list[Provider],
-    options: Options,
-) -> list[dict]:
-    gaps = [gap for report in reports for gap in report.gaps]
-    gaps += [f"Nobody covered: {report.angle}" for report in reports if report.error]
-    if not gaps:
-        return []
-    covered = [{"angle": r.angle, "links": len(r.findings)} for r in reports if not r.error]
-    prompt = prompts.follow_up(brief, profile, covered, gaps, options.scouts)
-    try:
-        answer = _ask_any(providers, prompt, prompts.FOLLOW_UP_SCHEMA, options)
-    except RunError:
-        return []  # The first round still makes a useful index.
-    return _read_angles(answer.get("angles"), options.scouts)
-
-
 def _search_sites(
     brief: dict,
     angles: list[dict],
     searched: set[str],
     providers: list[Provider],
     options: Options,
+    known: Sites,
     folder: Path,
     done: int,
     say: Callable[[str], None],
@@ -263,7 +372,9 @@ def _search_sites(
     ]
     if failed:
         say(f"{len(failed)} could not be read, so asking for replacements")
-        _replace_failed(brief, failed, angles, searched, providers, options)
+        # Finding nothing is normal for a narrow search, so it says nothing about the rules.
+        known.relearn([s for s in failed if s["problem"] != searches.NOTHING])
+        _replace_failed(brief, failed, angles, searched, providers, options, known)
         added = [s for angle in angles for s in angle["site_searches"]]
         pages |= searches.open_all([s["address"] for s in added if s["address"] not in pages])
 
@@ -278,7 +389,7 @@ def _search_sites(
             record = [
                 {**s, "problem": "" if isinstance(page, str) else str(page)} for s, page in opened
             ]
-            name = f"{number:02}-{_slug(angle['name'])}.json"
+            name = f"{number:02}-{store.slug(angle['name'])}.json"
             _write(folder / "searches" / name, {"searches": record, "handed_over": shelves[-1]})
     return shelves
 
@@ -290,10 +401,12 @@ def _replace_failed(
     searched: set[str],
     providers: list[Provider],
     options: Options,
+    known: Sites,
 ) -> None:
     """Ask once for searches that work instead, and add them to the same angles."""
     try:
-        answer = _ask_any(providers, prompts.repair(brief, failed), prompts.REPAIR_SCHEMA, options)
+        prompt = prompts.repair(brief, failed, known.known())
+        answer = _ask_any(providers, prompt, prompts.REPAIR_SCHEMA, options)
     except RunError:
         return  # The scouts can still search for themselves.
     items = answer.get("searches") if isinstance(answer.get("searches"), list) else []
@@ -317,39 +430,52 @@ def _send_scouts(
     shelves: list[str],
     providers: list[Provider],
     options: Options,
-    folder: Path,
+    known: Sites,
+    job: dict,
     done: int,
     say: Callable[[str], None],
-) -> list[index.Report]:
+) -> list[Status]:
     # Ask for more than needed, because scouts overlap and some links turn out dead.
     per_scout = max(3, -(-options.links * 3 // (2 * options.scouts)))
 
-    def scout(position: int) -> index.Report:
+    def scout(position: int) -> Status:
         angle = angles[position]
-        today = datetime.now().date()
-        prompt = prompts.scout(brief, profile, angle, shelves[position], per_scout, today)
         # Start on this scout's own provider and fall back to one other.
         turn = (done + position) % len(providers)
         problems = []
+        added = 0
         for provider in (providers[turn:] + providers[:turn])[:2]:
+            ticket = store.ticket(job, done + position + 1, angle["name"], provider.name)
+            today = datetime.now().date()
+            prompt = prompts.scout(
+                brief, profile, angle, shelves[position], per_scout, today, known.known(), ticket
+            )
             try:
                 model = options.models.get("scouts", provider.name)
                 answer = provider.ask(
-                    prompt, prompts.FINDINGS_SCHEMA, model=model, timeout=options.timeout
+                    prompt,
+                    prompts.STATUS_SCHEMA,
+                    model=model,
+                    timeout=options.timeout,
+                    writable=[Path(job["run"]), Path(job["combined"])],
                 )
+                issues = _read_issues(answer)
+                if answer.get("could_add") is not True:
+                    reasons = "; ".join(i["problem"] for i in issues) or "no reason given"
+                    raise ProviderError(f"could not add to the index: {reasons}")
             except ProviderError as error:
                 problems.append(f"{provider.name}: {error}")
                 say(f"{provider.tool} failed on {angle['name']}: {error}")
+                added += store.status(ticket)["links"]
                 continue
-            report = index.read_report(answer, angle["name"], provider.name)
-            say(f"{provider.tool} found {len(report.findings)} links on {angle['name']}")
-            break
-        else:
-            first = providers[turn].name
-            report = index.Report(angle["name"], first, error=index.clean("; ".join(problems)))
-        name = f"{done + position + 1:02}-{report.provider}-{_slug(angle['name'])}.json"
-        _write(folder / "scouts" / name, asdict(report))
-        return report
+            status = store.status(ticket)
+            added += status["links"]
+            say(f"{provider.tool} added {status['links']} links on {angle['name']}")
+            for issue in issues:
+                say(f"{provider.tool} reported {issue['kind']}: {issue['problem']}")
+            return Status(angle["name"], provider.name, added, status["gaps"], issues=issues)
+        error = index.clean("; ".join(problems))
+        return Status(angle["name"], providers[turn].name, added, error=error)
 
     say(f"Sending {len(angles)} scouts")
     with ThreadPoolExecutor(max_workers=len(angles)) as pool:
@@ -360,30 +486,18 @@ def _send_scouts(
             raise
 
 
-def _drop_dead(entries: list[index.Entry], wanted: int) -> tuple[list[index.Entry], list[dict]]:
-    """Check links from the top until enough good ones are found."""
-    good: list[index.Entry] = []
-    dead: list[dict] = []
-    rest = entries
-    while rest and len(good) < wanted:
-        batch, rest = rest[: wanted - len(good)], rest[wanted - len(good) :]
-        results = links.check_all([entry.url for entry in batch])
-        for entry in batch:
-            state, reason = results[entry.url]
-            if state == "dead":
-                dead.append({"url": entry.url, "reason": reason})
-                continue
-            entry.unverified = index.clean(reason, 120)
-            good.append(entry)
-    return good, dead
-
-
-def _slug(text: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40].strip("-") or "run"
+def _read_issues(answer: dict) -> list[dict]:
+    items = answer.get("issues") if isinstance(answer.get("issues"), list) else []
+    limits = {"kind": 40, "address": 600, "problem": 300}
+    return [
+        {field: index.clean(item.get(field), limit) for field, limit in limits.items()}
+        for item in items
+        if isinstance(item, dict) and index.clean(item.get("problem"))
+    ]
 
 
 def _new_folder(out: Path, started: datetime, title: str) -> Path:
-    base = f"{started:%Y-%m-%d-%H%M%S}-{_slug(title)}"
+    base = f"{started:%Y-%m-%d-%H%M%S}-{store.slug(title)}"
     for suffix in ["", *(f"-{n}" for n in range(2, 100))]:
         folder = out / (base + suffix)
         try:
@@ -396,4 +510,8 @@ def _new_folder(out: Path, started: datetime, title: str) -> Path:
 
 
 def _write(path: Path, value: object) -> None:
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    path.write_text(_json(value), encoding="utf-8")
+
+
+def _json(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, indent=2) + "\n"

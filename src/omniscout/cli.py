@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
+from omniscout import store
 from omniscout.models import SettingsError, load
 from omniscout.providers import PROVIDERS, Provider
 from omniscout.run import Options, RunError, scouting_run
@@ -19,6 +21,8 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.command == "doctor":
         return _doctor()
+    if args.command in ("add", "seen"):
+        return _store(args)
     return _scout(args)
 
 
@@ -69,18 +73,33 @@ def _parser() -> argparse.ArgumentParser:
     scout.add_argument("--no-check", action="store_true", help="skip checking that links open")
     scout.add_argument("--out", type=Path, default=Path("runs"), help="where runs are saved")
     commands.add_parser("doctor", help="show which providers are installed")
+    add = commands.add_parser("add", help="used by scouts: put finds in the index")
+    add.add_argument("ticket", type=Path)
+    add.add_argument("file", type=Path)
+    seen = commands.add_parser("seen", help="used by scouts: what is in the index already")
+    seen.add_argument("ticket", type=Path)
     return parser
 
 
+class _Direction(str):
+    """What to look for, with the name of the file it came from."""
+
+    name = ""
+
+
 def _direction(text: str) -> str:
+    name = ""
     if text.startswith("@"):
+        name = Path(text[1:]).stem
         try:
             text = Path(text[1:]).read_text(encoding="utf-8-sig")
         except (OSError, UnicodeDecodeError) as error:
             raise argparse.ArgumentTypeError(f"cannot read {text[1:]}: {error}") from None
     if not text.strip():
         raise argparse.ArgumentTypeError("say what to look for")
-    return text.strip()
+    direction = _Direction(text.strip())
+    direction.name = name
+    return direction
 
 
 def _between(low: int, high: int):
@@ -138,6 +157,7 @@ def _scout(args: argparse.Namespace) -> int:
         timeout=args.timeout,
         models=models,
         check_links=not args.no_check,
+        name=args.direction.name,
     )
     try:
         result = scouting_run(args.direction, _pick(args.providers), options, args.out, _say)
@@ -149,8 +169,24 @@ def _scout(args: argparse.Namespace) -> int:
         return 130
     # Kept short on purpose: another agent may be the one reading this.
     print(f"{result.links} links: {result.folder / 'index.md'}")
+    print(f"{result.new} new in the index for this request: {result.index}")
     if result.failed:
-        print(f"{result.failed} scouts failed; the index lists them")
+        print(f"{result.failed} scouts failed; see {result.folder / 'status.json'}")
+    return 0
+
+
+def _store(args: argparse.Namespace) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    try:
+        if args.command == "add":
+            answer = store.add(args.ticket, args.file.read_bytes())
+        else:
+            answer = store.seen(args.ticket)
+    except (OSError, ValueError) as error:
+        _say(f"omniscout: {error}")
+        return 1
+    print(json.dumps(answer, ensure_ascii=False))
     return 0
 
 

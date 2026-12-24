@@ -19,6 +19,8 @@ def tools(tmp_path, monkeypatch):
     log.touch()
     monkeypatch.setenv("PATH", str(bin_dir))
     monkeypatch.setenv("FAKE_LOG", str(log))
+    # Scouts run `python -m omniscout` from their own folder.
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).parents[1] / "src"))
     # Keep the developer's own settings files out of the tests.
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)

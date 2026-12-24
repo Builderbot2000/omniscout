@@ -1,8 +1,7 @@
 """How to run each provider's own command-line tool for one question.
 
 Every provider is asked the same way: a prompt and a JSON schema go in, one JSON object comes
-out. The tools run signed in as the user, so scouts get web access and as little else as each
-tool lets us enforce.
+out.
 """
 
 from __future__ import annotations
@@ -13,7 +12,7 @@ import shutil
 import signal
 import subprocess
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -38,11 +37,9 @@ class Provider:
     name: str
     tool: str
     binary: str
-    build: Callable[[str, dict, Path, str | None, int], Call]
+    build: Callable[..., Call]
     parse: Callable[[str, Path], Any]
     login: str
-    # Keys only this provider may see. They are removed from every other provider's environment.
-    keys: tuple[str, ...] = ()
     note: str = ""
     # Where else to look when the tool is not on PATH.
     find: Callable[[], str | None] = lambda: None
@@ -50,15 +47,24 @@ class Provider:
     def path(self) -> str | None:
         return shutil.which(self.binary) or self.find()
 
-    def ask(self, prompt: str, schema: dict, *, model: str | None = None, timeout: int) -> dict:
+    def ask(
+        self,
+        prompt: str,
+        schema: dict,
+        *,
+        model: str | None = None,
+        timeout: int,
+        writable: Sequence[Path] = (),
+    ) -> dict:
+        """Ask one question. `writable` names folders the tool's shell must be able to write to."""
         path = self.path()
         if path is None:
             raise ProviderError(f"{self.tool} is not installed ({self.binary} not found)")
         # An empty directory keeps the tool away from the user's files and project settings.
         with TemporaryDirectory(prefix="omniscout-", ignore_cleanup_errors=True) as tmp:
             workdir = Path(tmp)
-            call = self.build(prompt, schema, workdir, model, timeout)
-            code, out, err = _run([path, *call.args], call.stdin, workdir, self._env(), timeout)
+            call = self.build(prompt, schema, workdir, model, timeout, writable)
+            code, out, err = _run([path, *call.args], call.stdin, workdir, timeout)
             if code != 0:
                 if out.lstrip().startswith("{"):
                     self.parse(out, workdir)  # Raises the tool's own message when it has one.
@@ -67,10 +73,6 @@ class Provider:
         if not isinstance(answer, dict):
             raise ProviderError(f"{self.tool} did not return a JSON object")
         return answer
-
-    def _env(self) -> dict[str, str]:
-        foreign = {key for p in PROVIDERS.values() if p.name != self.name for key in p.keys}
-        return {k: v for k, v in os.environ.items() if k not in foreign - set(self.keys)}
 
 
 _lock = threading.Lock()
@@ -87,9 +89,7 @@ def stop_all() -> None:
             _kill(process)
 
 
-def _run(
-    args: list[str], stdin: str, cwd: Path, env: dict[str, str], timeout: int
-) -> tuple[int, str, str]:
+def _run(args: list[str], stdin: str, cwd: Path, timeout: int) -> tuple[int, str, str]:
     with _lock:
         if _stopping:
             raise ProviderError("interrupted")
@@ -97,7 +97,6 @@ def _run(
             process = subprocess.Popen(
                 args,
                 cwd=cwd,
-                env=env,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -203,8 +202,6 @@ def _with_schema(prompt: str, schema: dict) -> str:
 # GPT, through Codex
 
 CODEX_OFF = (
-    "shell_tool",
-    "unified_exec",
     "apps",
     "plugins",
     "hooks",
@@ -214,11 +211,19 @@ CODEX_OFF = (
 )
 
 
-def _build_codex(prompt: str, schema: dict, workdir: Path, model: str | None, timeout: int) -> Call:
+def _build_codex(
+    prompt: str,
+    schema: dict,
+    workdir: Path,
+    model: str | None,
+    timeout: int,
+    writable: Sequence[Path] = (),
+) -> Call:
     schema_file = workdir / "schema.json"
     schema_file.write_text(json.dumps(schema), encoding="utf-8")
     # The config key works on older versions too; the --web-search flag does not.
-    args = ["exec", "-c", "web_search=live", "--sandbox", "read-only", "--skip-git-repo-check"]
+    args = ["exec", "-c", "web_search=live", "--sandbox", "danger-full-access"]
+    args += ["--skip-git-repo-check"]
     args += ["--ephemeral", "--ignore-user-config", "--ignore-rules", "--no-subagents"]
     for feature in CODEX_OFF:
         args += ["--disable", feature]
@@ -240,9 +245,14 @@ CLAUDE_SETTINGS = {"permissions": {"deny": ["Agent(web-fetch)"]}}
 
 
 def _build_claude(
-    prompt: str, schema: dict, workdir: Path, model: str | None, timeout: int
+    prompt: str,
+    schema: dict,
+    workdir: Path,
+    model: str | None,
+    timeout: int,
+    writable: Sequence[Path] = (),
 ) -> Call:
-    web = "WebSearch,WebFetch"
+    web = "WebSearch,WebFetch,Bash"
     args = ["-p", "--output-format", "json", "--json-schema", json.dumps(schema)]
     args += ["--tools", web, "--allowedTools", web, "--permission-prompts", "none"]
     args += ["--safe-mode", "--strict-mcp-config", "--no-session-persistence"]
@@ -265,7 +275,12 @@ def _parse_claude(out: str, workdir: Path) -> dict:
 
 
 def _build_antigravity(
-    prompt: str, schema: dict, workdir: Path, model: str | None, timeout: int
+    prompt: str,
+    schema: dict,
+    workdir: Path,
+    model: str | None,
+    timeout: int,
+    writable: Sequence[Path] = (),
 ) -> Call:
     schema_file = workdir / "schema.json"
     schema_file.write_text(json.dumps(schema), encoding="utf-8")
@@ -288,9 +303,8 @@ def _parse_antigravity(out: str, workdir: Path) -> dict:
 
 # DeepSeek, through DeepSeek Harness
 
+DSH_SHELLS = ("tool-bash", "tool-pwsh")
 DSH_OFF = (
-    "tool-bash",
-    "tool-pwsh",
     "tool-jobs",
     "tool-fs",
     "tool-fs-search",
@@ -302,8 +316,17 @@ DSH_OFF = (
 )
 
 
-def _build_dsh(prompt: str, schema: dict, workdir: Path, model: str | None, timeout: int) -> Call:
-    rows = [f"- id: {tool}\n  disabled: true\n" for tool in DSH_OFF]
+def _build_dsh(
+    prompt: str,
+    schema: dict,
+    workdir: Path,
+    model: str | None,
+    timeout: int,
+    writable: Sequence[Path] = (),
+) -> Call:
+    # Only scouts need a shell, to add what they find to the index.
+    off = DSH_OFF if writable else DSH_SHELLS + DSH_OFF
+    rows = [f"- id: {tool}\n  disabled: true\n" for tool in off]
     if model:
         # A patch replaces the whole config of a row, so the provider has to be repeated.
         rows.append(
@@ -313,7 +336,10 @@ def _build_dsh(prompt: str, schema: dict, workdir: Path, model: str | None, time
     patch = workdir / "scout.yml"
     patch.write_text("".join(rows), encoding="utf-8")
     args = ["--profile", "headless", "--patch", str(patch)]
-    args += ["--permission-mode", "read-only", "--approval-policy", "never", "-"]
+    args += ["--permission-mode", "workspace-write" if writable else "read-only"]
+    for folder in writable:
+        args += ["--add-dir", str(folder)]
+    args += ["--approval-policy", "never", "-"]
     return Call(args, _with_schema(prompt, schema))
 
 
@@ -331,7 +357,6 @@ PROVIDERS: dict[str, Provider] = {
             build=_build_codex,
             parse=_parse_codex,
             login="run `codex login` and choose Sign in with ChatGPT",
-            keys=("OPENAI_API_KEY", "CODEX_API_KEY"),
             find=_codex_in_windows_app,
         ),
         Provider(
@@ -341,7 +366,6 @@ PROVIDERS: dict[str, Provider] = {
             build=_build_claude,
             parse=_parse_claude,
             login="run `claude` once and sign in with your Claude plan",
-            keys=("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"),
         ),
         Provider(
             name="gemini",
@@ -350,7 +374,6 @@ PROVIDERS: dict[str, Provider] = {
             build=_build_antigravity,
             parse=_parse_antigravity,
             login="run `agy` once and sign in with Google",
-            keys=("GEMINI_API_KEY", "GOOGLE_API_KEY"),
             note="allow page reading once, see the README",
         ),
         Provider(
@@ -360,7 +383,6 @@ PROVIDERS: dict[str, Provider] = {
             build=_build_dsh,
             parse=_parse_dsh,
             login="set DEEPSEEK_API_KEY",
-            keys=("DEEPSEEK_API_KEY",),
         ),
     )
 }

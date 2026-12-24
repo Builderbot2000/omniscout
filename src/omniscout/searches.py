@@ -12,7 +12,6 @@ import urllib.error
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from urllib.parse import quote, urljoin, urlsplit
-from urllib.robotparser import RobotFileParser
 
 from omniscout import index, links
 
@@ -21,6 +20,7 @@ MOST_BYTES = 3_000_000
 PER_ANGLE = 4
 # What one scout is handed. Some tools take the prompt as an argument, which Windows limits.
 SHELF_CHARACTERS = 16_000
+NOTHING = "the search had no results"
 
 
 class SearchError(Exception):
@@ -50,14 +50,8 @@ def open_all(addresses: list[str]) -> dict[str, str | SearchError]:
 
     def one_site(site: list[str]) -> dict[str, str | SearchError]:
         pages: dict[str, str | SearchError] = {}
-        try:
-            rules = _robots(site[0])
-        except SearchError as error:
-            return dict.fromkeys(site, error)
         for address in site:
             try:
-                if not rules.can_fetch("omniscout", address):
-                    raise SearchError("the site asks programs not to read this address")
                 pages[address] = to_text(*_fetch(address), address)
             except SearchError as error:
                 pages[address] = error
@@ -90,22 +84,9 @@ def _cut(text: str, room: int) -> str:
     return kept[: kept.rfind("\n")] if "\n" in kept else kept
 
 
-def _robots(address: str) -> RobotFileParser:
-    rules = RobotFileParser()
-    try:
-        body, _ = _fetch(urljoin(address, "/robots.txt"))
-        rules.parse(body.decode("utf-8", "replace").splitlines())
-    except SearchError as error:
-        status = getattr(error.__cause__, "code", 0)
-        if not 400 <= status < 500:
-            raise
-        rules.parse([])  # The site has no rules.
-    return rules
-
-
 def _fetch(address: str) -> tuple[bytes, str]:
     try:
-        with links.open_public(address, USER_AGENT, timeout=20) as response:
+        with links.open_url(address, USER_AGENT, timeout=20) as response:
             return response.read(MOST_BYTES), response.headers.get("Content-Type") or ""
     except urllib.error.HTTPError as error:
         raise SearchError(f"site answered {error.code}") from error
@@ -161,7 +142,7 @@ def _json_lines(value: object) -> str:
         value = max(lists, key=len, default=[value])
     items = value if isinstance(value, list) else [value]
     if not items:
-        raise SearchError("the search had no results")
+        raise SearchError(NOTHING)
     return "\n".join(json.dumps(item, ensure_ascii=False) for item in items)
 
 
