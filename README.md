@@ -49,6 +49,8 @@ omniscout scout "small workshops that still make mechanical calculators"
 omniscout scout "new ideas in tidal power" --with gpt,claude --scouts 6 --links 40
 ```
 
+For a longer direction, write it in a file and pass `@direction.txt`.
+
 | Option | Meaning | Default |
 | --- | --- | --- |
 | `--with` | Providers to mix | every installed one |

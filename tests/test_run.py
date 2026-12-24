@@ -87,6 +87,22 @@ def test_model_reaches_the_right_tool(tools, tmp_path):
         assert ("sonnet" in call["args"]) == (call["tool"] == "claude")
 
 
+def test_direction_from_a_file(tools, tmp_path):
+    source = tmp_path / "direction.txt"
+    source.write_text("静かな青春小説\n", encoding="utf-8")
+    assert main(["scout", f"@{source}", "--no-check", "--out", str(tmp_path / "runs")]) == 0
+    brief = json.loads((only_run(tmp_path) / "brief.json").read_text(encoding="utf-8"))
+    assert brief["direction"] == "静かな青春小説"
+
+
+def test_progress_survives_a_narrow_console(tools, tmp_path):
+    env = {**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"}
+    env["PYTHONPATH"] = str(Path(__file__).parents[1] / "src")
+    code = "from omniscout import cli; cli.main(['doctor']); cli._say('小説')"
+    run = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True)
+    assert run.returncode == 0, run.stderr
+
+
 def test_missing_provider_is_named(tools, tmp_path, capsys):
     (tools.bin / "agy").unlink()
     assert scout(tmp_path, "--with", "gemini") == 1

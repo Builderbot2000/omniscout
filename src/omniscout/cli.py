@@ -11,6 +11,10 @@ from omniscout.run import Options, RunError, scouting_run
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        # Windows consoles may not have every character a title can contain.
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     args = _parser().parse_args(argv)
     if args.command == "doctor":
         return _doctor()
@@ -25,7 +29,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     commands = parser.add_subparsers(dest="command", required=True)
     scout = commands.add_parser("scout", help="run scouts on a direction")
-    scout.add_argument("direction", help="what to look for, in plain words")
+    scout.add_argument(
+        "direction", type=_direction, help="what to look for, or @file to read it from a file"
+    )
     scout.add_argument(
         "--with",
         dest="providers",
@@ -61,6 +67,17 @@ def _parser() -> argparse.ArgumentParser:
     scout.add_argument("--out", type=Path, default=Path("runs"), help="where runs are saved")
     commands.add_parser("doctor", help="show which providers are installed")
     return parser
+
+
+def _direction(text: str) -> str:
+    if text.startswith("@"):
+        try:
+            text = Path(text[1:]).read_text(encoding="utf-8-sig")
+        except (OSError, UnicodeDecodeError) as error:
+            raise argparse.ArgumentTypeError(f"cannot read {text[1:]}: {error}") from None
+    if not text.strip():
+        raise argparse.ArgumentTypeError("say what to look for")
+    return text.strip()
 
 
 def _between(low: int, high: int):
