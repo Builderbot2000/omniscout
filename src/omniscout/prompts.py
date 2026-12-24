@@ -310,8 +310,9 @@ to do.
 
 Add at most {links} findings in all, the best ones. Fewer good ones beat a full list. For each: \
 the exact URL you opened, its title, a synopsis of what it is about (the premise and what \
-happens, in a few sentences, in the language of the brief, taken from the page itself), one or two \
-sentences on why it is interesting for this brief, who published it, the publication date as \
+happens, in a few sentences, always in English even when the page is in another language, taken \
+from the page itself), one or two sentences in English on why it is interesting for this brief, who \
+published it, the publication date as \
 YYYY-MM-DD (or as much as the page shows, or an empty string), its kind (article, paper, video, \
 tool, discussion and so on), and a rating from 1 to 5 for fit with the brief, where 5 means they \
 would regret missing it. Put promising pages you could not open under could_not_open. Under gaps, \
